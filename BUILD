@@ -190,6 +190,7 @@ cc_library(
         "kernels-impl/Int8-Int4.cc",
         "kernels-impl/Int4-Int8.cc",
         "kernels-impl/Int4-Int4.cc",
+        "kernels-impl/Int8-Int4Shift.cc",
         "kernels-impl/Int8-Ternary.cc",
         "kernels-impl/Ternary-Int8.cc",
         "kernels-impl/Ternary-Ternary.cc",
