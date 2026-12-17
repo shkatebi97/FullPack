@@ -2110,6 +2110,21 @@ namespace LowPrecision{
             }
             return Status::Success;
         }
+        Status ApplyDowncastScalar(const int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff){
+            if (downcast_coeff == 0) return Status::NotSupported;  // would divide by zero
+            if (shape.number_dims == 1){
+                for (int i = 0; i < shape.size[0]; i++)
+                    output[i] = SaturateInt32ToInt8(input[i] / downcast_coeff);
+            }
+            else if (shape.number_dims == 2){
+                for (int j = 0; j < shape.size[0]; j++)
+                    for (int i = 0; i < shape.size[1]; i++)
+                        output[j * shape.size[1] + i] = SaturateInt32ToInt8(input[j * shape.size[1] + i] / downcast_coeff);
+            }
+            else
+                return Status::NotSupported;
+            return Status::Success;
+        }
         Status ApplyDowncast(int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff){
             #ifdef DOWNCASTING_FUSED_IN_KERNEL
             return Status::Success;
@@ -2206,18 +2221,7 @@ namespace LowPrecision{
             );
             return Status::Success;
             #else
-            if (shape.number_dims == 1){
-                for (int i = 0; i < shape.size[0]; i++)
-                    output[i] = input[i] / downcast_coeff;
-            }
-            else if (shape.number_dims == 2){
-                for (int j = 0; j < shape.size[0]; j++)
-                    for (int i = 0; i < shape.size[1]; i++)
-                        output[j * shape.size[1] + i] = input[j * shape.size[1] + i] / downcast_coeff;
-            }
-            else
-                return Status::NotSupported;
-            return Status::Success;
+            return ApplyDowncastScalar(input, output, shape, downcast_coeff);
             #endif
             #endif
             #endif

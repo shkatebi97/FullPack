@@ -142,11 +142,42 @@ static void test_layer_policy_12_13() {
          "tflite_fc_all_layers_selected");
 }
 
+static void test_downcast_saturation() {
+  using LowPrecision::FullyConnected::ApplyDowncastScalar;
+  using LowPrecision::FullyConnected::SaturateInt32ToInt8;
+  expect(SaturateInt32ToInt8(127) == 127 && SaturateInt32ToInt8(128) == 127,
+         "downcast_clamp_upper_edge");
+  expect(SaturateInt32ToInt8(-128) == -128 && SaturateInt32ToInt8(-129) == -128,
+         "downcast_clamp_lower_edge");
+  expect(SaturateInt32ToInt8(INT32_MAX) == 127 && SaturateInt32ToInt8(INT32_MIN) == -128,
+         "downcast_clamp_int32_extremes");
+  // Without clamping 256 would wrap to 0 and 300 to 44.
+  int32_t in[8] = {0, 256, 300, -300, 100000, -100000, 255, -255};
+  int8_t out[8] = {};
+  auto ret = ApplyDowncastScalar(in, out, make_shape(2, 4), 1);
+  bool ok = ret == LowPrecision::Status::Success && out[0] == 0 && out[1] == 127 &&
+            out[2] == 127 && out[3] == -128 && out[4] == 127 && out[5] == -128 &&
+            out[6] == 127 && out[7] == -128;
+  expect(ok, "downcast_scalar_saturates_matrix");
+  // The coefficient divides first (truncating toward zero), then clamps.
+  int32_t in2[4] = {1000, -1000, 255, -257};
+  int8_t out2[4] = {};
+  int dims1[1] = {4};
+  ret = ApplyDowncastScalar(in2, out2, LowPrecision::get_shape(dims1, 1), 4);
+  ok = ret == LowPrecision::Status::Success && out2[0] == 127 && out2[1] == -128 &&
+       out2[2] == 63 && out2[3] == -64;
+  expect(ok, "downcast_scalar_divides_then_clamps");
+  expect(ApplyDowncastScalar(in2, out2, LowPrecision::get_shape(dims1, 1), 0) ==
+             LowPrecision::Status::NotSupported,
+         "downcast_scalar_zero_coeff_rejected");
+}
+
 int main() {
   std::cout << "IsArmV8Runtime=" << (IsArmV8Runtime() ? 1 : 0) << std::endl;
   test_parse_and_gates();
   test_af32wi8_gemm();
   test_layer_policy_12_13();
+  test_downcast_saturation();
   std::cout << (g_failed ? "FAILED: " : "OK: ") << g_failed << " failures\n";
   return g_failed ? 1 : 0;
 }

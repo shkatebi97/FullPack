@@ -145,6 +145,13 @@ namespace LowPrecision {
         template<typename Ti, typename To>
         Status DePadMatrixFromShapeToShape(const Ti* input, To* output, Shape from_shape, Shape to_shape);
         Status ApplyDowncast(int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff);
+        // Saturating int32 -> int8 conversion: values outside [-128, 127] clamp
+        // instead of wrapping (same behaviour as the ARM sqxtn path).
+        inline int8_t SaturateInt32ToInt8(int32_t value){
+            return (int8_t)(value > 127 ? 127 : (value < -128 ? -128 : value));
+        }
+        // Portable reference of ApplyDowncast: divide by downcast_coeff, then saturate.
+        Status ApplyDowncastScalar(const int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff);
         void doScallingFactorMultiplication(int32_t* input, const float* scalling_factor, float* output,
                                             int batch_n, int input_n);
         LowPrecision::Status Mul(Matrix& lhs, Matrix& rhs, Matrix& dst, Method method, TimingDetailes* timing=nullptr);
