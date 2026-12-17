@@ -2065,31 +2065,42 @@ namespace LowPrecision{
                 input_sizes[i] = new_shape.size[i];
             return LowPrecision::Status::Success;
         }
+        // Element conversion used by Pad/DePad. Only int32 -> int8 (the downcast
+        // path) needs saturation; everything else is a plain conversion.
+        template <typename Ti, typename To>
+        struct PadElementConverter {
+            static inline To convert(Ti value){ return static_cast<To>(value); }
+        };
+        template <>
+        struct PadElementConverter<int32_t, int8_t> {
+            static inline int8_t convert(int32_t value){ return SaturateInt32ToInt8(value); }
+        };
+        // All sizes below are element counts: the copies are element-wise (not
+        // memcpy/memset with an element count passed as a byte count).
         template <typename Ti, typename To>
         Status PadMatrixFromShapeToShape(const Ti* input, To* output, Shape from_shape, Shape to_shape, const To pad_value){
             if (from_shape.number_dims != to_shape.number_dims) return Status::DimensionsMisMatch;
             if (from_shape.number_dims <= 0) return Status::SizesMisMatch;
             int num_dims = from_shape.number_dims;
             if (num_dims == 2){ // We only accept matrix or vector.
+                if (to_shape.size[0] < from_shape.size[0] || to_shape.size[1] < from_shape.size[1])
+                    return Status::SizesMisMatch;
                 for (int j = 0; j < from_shape.size[0]; j++){
-                    std::memcpy(&output[j * to_shape.size[1]], &input[j * from_shape.size[1]], from_shape.size[1]);
-                    // std::copy(&input[j * from_shape.size[1]], &input[(j + 1) * from_shape.size[1]], &output[j * to_shape.size[1]]);
-                    std::memset(&output[j * to_shape.size[1] + from_shape.size[1]], pad_value, to_shape.size[1] - from_shape.size[1]);
-                    // for (int i = from_shape.size[1]; i < to_shape.size[1]; i++)
-                    //     output[j * to_shape.size[1] + i] = pad_value;
+                    for (int i = 0; i < from_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = PadElementConverter<Ti, To>::convert(input[j * from_shape.size[1] + i]);
+                    for (int i = from_shape.size[1]; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = pad_value;
                 }
-                std::memset(&output[from_shape.size[0] * to_shape.size[1]], pad_value, (to_shape.size[0] - from_shape.size[0]) * to_shape.size[1]);
-                // for (int j = from_shape.size[0]; j < to_shape.size[0]; j++){
-                //     for (int i = 0; i < to_shape.size[1]; i++)
-                //         output[j * to_shape.size[1] + i] = pad_value;
-                // }
+                for (int j = from_shape.size[0]; j < to_shape.size[0]; j++)
+                    for (int i = 0; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = pad_value;
             }
             else{
-                std::memcpy(output, input, from_shape.size[0]);
-                // std::copy(input, &input[from_shape.size[0]], output);
-                std::memset(&output[from_shape.size[0]], pad_value, to_shape.size[0] - from_shape.size[0]);
-                // for (int i = from_shape.size[0]; i < to_shape.size[0]; i++)
-                //     output[i] = pad_value;
+                if (to_shape.size[0] < from_shape.size[0]) return Status::SizesMisMatch;
+                for (int i = 0; i < from_shape.size[0]; i++)
+                    output[i] = PadElementConverter<Ti, To>::convert(input[i]);
+                for (int i = from_shape.size[0]; i < to_shape.size[0]; i++)
+                    output[i] = pad_value;
             }
             return Status::Success;
         }
@@ -2099,17 +2110,27 @@ namespace LowPrecision{
             if (from_shape.number_dims <= 0) return Status::SizesMisMatch;
             int num_dims = to_shape.number_dims;
             if (num_dims == 2){ // We only accept matrix or vector.
-                for (int j = 0; j < to_shape.size[0]; j++){
-                    std::memcpy(&output[j * to_shape.size[1]], &input[j * from_shape.size[1]], to_shape.size[1]);
-                    // std::copy(&input[j * from_shape.size[1]], &input[j * from_shape.size[1] + to_shape.size[1]], &output[j * to_shape.size[1]]);
-                }
+                if (from_shape.size[0] < to_shape.size[0] || from_shape.size[1] < to_shape.size[1])
+                    return Status::SizesMisMatch;
+                for (int j = 0; j < to_shape.size[0]; j++)
+                    for (int i = 0; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = PadElementConverter<Ti, To>::convert(input[j * from_shape.size[1] + i]);
             }
             else{
-                std::memcpy(output, input, to_shape.size[0]);
-                // std::copy(input, &input[to_shape.size[0]], output);
+                if (from_shape.size[0] < to_shape.size[0]) return Status::SizesMisMatch;
+                for (int i = 0; i < to_shape.size[0]; i++)
+                    output[i] = PadElementConverter<Ti, To>::convert(input[i]);
             }
             return Status::Success;
         }
+        // Explicit instantiations so unit tests can exercise the element types in use.
+        template Status PadMatrixFromShapeToShape<int8_t, int8_t>(const int8_t*, int8_t*, Shape, Shape, const int8_t);
+        template Status PadMatrixFromShapeToShape<float, float>(const float*, float*, Shape, Shape, const float);
+        template Status PadMatrixFromShapeToShape<int32_t, int32_t>(const int32_t*, int32_t*, Shape, Shape, const int32_t);
+        template Status DePadMatrixFromShapeToShape<int8_t, int8_t>(const int8_t*, int8_t*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<float, float>(const float*, float*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<int32_t, int32_t>(const int32_t*, int32_t*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<int32_t, int8_t>(const int32_t*, int8_t*, Shape, Shape);
         Status ApplyDowncastScalar(const int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff){
             if (downcast_coeff == 0) return Status::NotSupported;  // would divide by zero
             if (shape.number_dims == 1){

@@ -172,12 +172,133 @@ static void test_downcast_saturation() {
          "downcast_scalar_zero_coeff_rejected");
 }
 
+static void test_pad_depad_element_counts() {
+  using LowPrecision::FullyConnected::DePadMatrixFromShapeToShape;
+  using LowPrecision::FullyConnected::PadMatrixFromShapeToShape;
+  using LowPrecision::Status;
+  // float: before the fix only a quarter of each row was copied.
+  {
+    float in[2 * 3] = {1.5f, -2.5f, 3.5f, 4.5f, -5.5f, 6.5f};
+    float out[4 * 8];
+    for (float& v : out) v = 99.f;
+    auto ret = PadMatrixFromShapeToShape<float, float>(in, out, make_shape(2, 3), make_shape(4, 8), 0.f);
+    bool ok = ret == Status::Success;
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 8; ++i) {
+        float want = (j < 2 && i < 3) ? in[j * 3 + i] : 0.f;
+        ok = ok && out[j * 8 + i] == want;
+      }
+    expect(ok, "pad_float_copies_all_elements_and_zero_fills");
+    float back[2 * 3] = {};
+    ret = DePadMatrixFromShapeToShape<float, float>(out, back, make_shape(4, 8), make_shape(2, 3));
+    ok = ret == Status::Success;
+    for (int i = 0; i < 6; ++i) ok = ok && back[i] == in[i];
+    expect(ok, "depad_float_roundtrip");
+  }
+  // int32: values above 255 used to be cut to their low byte pattern.
+  {
+    int32_t in[2 * 3] = {70000, -70000, 3, 4, -5, 6};
+    int32_t out[2 * 4];
+    for (int32_t& v : out) v = 7;
+    auto ret = PadMatrixFromShapeToShape<int32_t, int32_t>(in, out, make_shape(2, 3), make_shape(2, 4), 0);
+    bool ok = ret == Status::Success && out[0] == 70000 && out[1] == -70000 &&
+              out[3] == 0 && out[4] == 4 && out[7] == 0;
+    expect(ok, "pad_int32_copies_all_elements");
+    int32_t back[2 * 3] = {};
+    ret = DePadMatrixFromShapeToShape<int32_t, int32_t>(out, back, make_shape(2, 4), make_shape(2, 3));
+    ok = ret == Status::Success;
+    for (int i = 0; i < 6; ++i) ok = ok && back[i] == in[i];
+    expect(ok, "depad_int32_roundtrip");
+  }
+  // int8 was already correct (1 byte per element); it must stay so.
+  {
+    int8_t in[3 * 5];
+    for (int i = 0; i < 15; ++i) in[i] = static_cast<int8_t>(i - 7);
+    int8_t out[4 * 8];
+    auto ret = PadMatrixFromShapeToShape<int8_t, int8_t>(in, out, make_shape(3, 5), make_shape(4, 8), 0);
+    bool ok = ret == Status::Success;
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 8; ++i)
+        ok = ok && out[j * 8 + i] == ((j < 3 && i < 5) ? in[j * 5 + i] : 0);
+    expect(ok, "pad_int8_unchanged");
+  }
+  // int32 -> int8 DePad is the downcast path: it converts (and saturates)
+  // values instead of copying raw bytes.
+  {
+    int32_t in[2 * 4] = {1, -1, 300, -300, 127, -128, 128, -129};
+    int8_t out[2 * 3] = {};
+    auto ret = DePadMatrixFromShapeToShape<int32_t, int8_t>(in, out, make_shape(2, 4), make_shape(2, 3));
+    bool ok = ret == Status::Success && out[0] == 1 && out[1] == -1 && out[2] == 127 &&
+              out[3] == 127 && out[4] == -128 && out[5] == 127;
+    expect(ok, "depad_int32_to_int8_converts_and_saturates");
+  }
+  {
+    float in[4] = {};
+    float out[2] = {};
+    expect(DePadMatrixFromShapeToShape<float, float>(in, out, make_shape(1, 2), make_shape(2, 2)) !=
+               Status::Success,
+           "depad_rejects_target_larger_than_source");
+  }
+}
+
+// AF32WI8 through Quantize + Multiply on shapes that are not multiples of 4/16.
+// Returns max |out - double reference|, or -1 if a stage failed.
+static double af32wi8_probe(int M, int K, int N) {
+  using namespace LowPrecision;
+  Shape in_shape = make_shape(M, K), filt_shape = make_shape(K, N), out_shape = make_shape(M, N);
+  Shape in_pad = FullyConnected::GetPaddedShape(Method::kAF32WI8, in_shape, true, MatrixType::Input);
+  Shape f_pad = FullyConnected::GetPaddedShape(Method::kAF32WI8, filt_shape, true, MatrixType::Weight);
+  Shape out_pad = FullyConnected::GetPaddedShape(Method::kAF32WI8, out_shape, true, MatrixType::Output);
+  std::vector<float> input(M * K), input_packed(in_pad.flatsize + 64, 0.f);
+  std::vector<float> output(out_pad.flatsize + 64, 0.f);
+  std::vector<int8_t> filter(K * N), filter_packed(f_pad.flatsize + 64, 0);
+  for (int i = 0; i < M * K; ++i) input[i] = static_cast<float>(((i * 17) % 200) - 100) / 100.f;
+  for (int i = 0; i < K * N; ++i) filter[i] = static_cast<int8_t>(((i * 13) % 254) - 127);
+  if (mask_out_source(FullyConnected::QuantizeFilter(Method::kAF32WI8, filter.data(), filt_shape,
+          filter_packed.data(), MemLayout::kRowMajor)) != Status::Success) return -1;
+  if (mask_out_source(FullyConnected::QuantizeInput(Method::kAF32WI8, input.data(), in_shape,
+          input_packed.data(), MemLayout::kRowMajor)) != Status::Success) return -1;
+  if (mask_out_source(FullyConnected::MultiplyInt8MultiBatched<float, int8_t, float>(
+          Method::kAF32WI8, input_packed.data(), in_shape, filter_packed.data(), filt_shape,
+          output.data(), out_shape)) != Status::Success) return -1;
+  double worst = 0;
+  for (int m = 0; m < M; ++m)
+    for (int n = 0; n < N; ++n) {
+      double ref = 0;
+      for (int k = 0; k < K; ++k) ref += (double)input[m * K + k] * (double)filter[k * N + n];
+      worst = std::max(worst, std::fabs((double)output[m * N + n] - ref));
+    }
+  return worst;
+}
+
+// Informational only (not counted as failures): AF32WI8 calls Multiply with the
+// raw K/M/N even though Quantize pads, so unaligned shapes are still wrong at
+// the kernel level. AF32WI8ShapeOk (M%4, K%16, N%4) keeps them out of TFLite.
+// Pad/DePad themselves are covered by test_pad_depad_element_counts().
+static void test_af32wi8_unaligned_shapes() {
+  struct Case { int m, k, n; };
+  const Case cases[] = {{8, 24, 8}, {8, 40, 8}, {8, 72, 8}, {8, 136, 8},
+                        {5, 16, 8}, {6, 16, 8}, {9, 16, 8}, {8, 16, 5}, {8, 16, 6}, {8, 16, 9}};
+  for (const Case& c : cases) {
+    double err = af32wi8_probe(c.m, c.k, c.n);
+    bool gated = !AF32WI8ShapeOk(c.m, c.k, c.n);
+    std::cout << "[INFO] af32wi8_unaligned_M" << c.m << "_K" << c.k << "_N" << c.n
+              << " max_abs=" << err << (gated ? " (rejected by AF32WI8ShapeOk)" : " (accepted!)")
+              << std::endl;
+    // The gate must keep every probed unaligned shape out of the kernel.
+    expect(gated, ("af32wi8_gate_rejects_M" + std::to_string(c.m) + "_K" + std::to_string(c.k) +
+                   "_N" + std::to_string(c.n)).c_str());
+  }
+}
+
 int main() {
   std::cout << "IsArmV8Runtime=" << (IsArmV8Runtime() ? 1 : 0) << std::endl;
   test_parse_and_gates();
   test_af32wi8_gemm();
   test_layer_policy_12_13();
   test_downcast_saturation();
+  test_pad_depad_element_counts();
+  test_af32wi8_unaligned_shapes();
   std::cout << (g_failed ? "FAILED: " : "OK: ") << g_failed << " failures\n";
   return g_failed ? 1 : 0;
 }
