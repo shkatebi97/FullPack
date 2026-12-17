@@ -90,7 +90,7 @@ export LowPrecisionFC=AF32WI8
 export LowPrecisionFC_Layers=ALL          # default if unset
 export LowPrecisionFC_Layers=0            # single FC index
 export LowPrecisionFC_Layers=0,2,5        # multiple indices
-export LowPrecisionFC_Layers=dense_1,fc2  # filter tensor name / substring
+export LowPrecisionFC_Layers=dense_1,fc2  # filter tensor name (whole components, e.g. fc2 matches model/fc2/MatMul, not fc20)
 export LowPrecisionFC_Debug=1             # optional logging
 ```
 

@@ -21,6 +21,11 @@ from typing import List, Optional, Set
 _INDEX_RE = re.compile(r"^\d+$")
 
 
+def _name_matches(name: str, token: str) -> bool:
+    """Whole name, or '/'- or ':'-delimited components (conv1 != conv10)."""
+    return re.search(r"(?:^|[/:])" + re.escape(token) + r"(?:$|[/:])", name) is not None
+
+
 @dataclass
 class LayerSelection:
     """Parsed LowPrecisionFC_Layers policy."""
@@ -35,12 +40,9 @@ class LayerSelection:
             return True
         if index is not None and index in self.indices:
             return True
-        if name is not None and name in self.names:
-            return True
-        # Also match if name contains any selected name as substring (TFLite mangling)
         if name is not None:
             for n in self.names:
-                if n and n in name:
+                if n and _name_matches(name, n):
                     return True
         return False
 
@@ -85,8 +87,8 @@ def is_arm_v8() -> bool:
 
 
 def af32wi8_shape_ok(m: int, k: int, n: int) -> bool:
-    """AF32WI8 requires M%4==0, K%8==0, N%4==0."""
-    return m % 4 == 0 and k % 8 == 0 and n % 4 == 0
+    """AF32WI8 requires M%4==0, K%16==0, N%4==0 (matches C++ AF32WI8ShapeOk)."""
+    return m % 4 == 0 and k % 16 == 0 and n % 4 == 0
 
 
 def should_apply_af32wi8(
@@ -96,7 +98,7 @@ def should_apply_af32wi8(
     layer_index: Optional[int] = None,
     layer_name: Optional[str] = None,
     m: int = 4,
-    k: int = 8,
+    k: int = 16,
     n: int = 4,
     require_arm: bool = True,
 ) -> bool:

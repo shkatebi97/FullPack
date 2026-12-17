@@ -50,6 +50,14 @@ static void test_parse_and_gates() {
            "parse_layers_by_name");
   }
   {
+    auto s = ParseLayerSelection("conv1");
+    expect(!s.IsSelected(-1, "conv10"), "name_exact_conv1_vs_conv10");
+    expect(s.IsSelected(-1, "conv1"), "name_exact_conv1_vs_conv1");
+    expect(s.IsSelected(-1, "model/conv1/Conv2D") && !s.IsSelected(-1, "model/conv10/Conv2D") &&
+               !s.IsSelected(-1, "xconv1") && !s.IsSelected(-1, "conv1_bn"),
+           "name_exact_component_boundaries");
+  }
+  {
     auto s = ParseLayerSelection("0,dense_1,3");
     expect(s.IsSelected(0) && s.IsSelected(3) && s.IsSelected(-1, "dense_1"),
            "parse_layers_mixed");
@@ -64,8 +72,9 @@ static void test_parse_and_gates() {
   expect(IsLayerSelected(2, ""), "should_apply_matched_layer");
   expect(!IsLayerSelected(1, ""), "should_apply_unmatched_layer");
 
-  expect(AF32WI8ShapeOk(4, 8, 4) && !AF32WI8ShapeOk(5, 8, 4) &&
-             !AF32WI8ShapeOk(4, 7, 4) && !AF32WI8ShapeOk(4, 8, 5),
+  expect(AF32WI8ShapeOk(4, 16, 4) && !AF32WI8ShapeOk(5, 16, 4) &&
+             !AF32WI8ShapeOk(4, 8, 4) && !AF32WI8ShapeOk(4, 24, 4) &&
+             !AF32WI8ShapeOk(4, 7, 4) && !AF32WI8ShapeOk(4, 16, 5),
          "af32wi8_rejects_bad_shapes");
   expect(IsArmV8Runtime(), "af32wi8_armv8_runtime_true");
 }
