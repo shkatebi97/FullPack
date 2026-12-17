@@ -10,7 +10,7 @@ Select which FullyConnected layers use the AF32WI8 (`float32` activations × `in
 | `LowPrecisionFC_Layers` | `ALL` (default if unset/empty) | Apply to every applicable FC |
 | | `0` | Only FC layer index `0` |
 | | `0,2,5` | Specific indices (order of FC Prepare) |
-| | `dense_1,fc2` | Match filter tensor name (exact or substring) |
+| | `dense_1,fc2` | Match filter tensor name: the whole name, or whole `/`- or `:`-delimited components of it (`conv1` matches `model/conv1/Conv2D`, not `conv10`) |
 | | `0,dense_1` | Mix of indices and names |
 | `LowPrecisionFC_Debug` | `1` | Log id/name/selected/appliable per FC |
 
@@ -18,7 +18,7 @@ Invalid tokens in `LowPrecisionFC_Layers` are **ignored** (safe). If every token
 
 ## Shape constraints (AF32WI8)
 
-- `M % 4 == 0`, `K % 8 == 0`, `N % 4 == 0`
+- `M % 4 == 0`, `K % 16 == 0`, `N % 4 == 0`
 - Non-ARMv8 hosts: kernel is not applied (`IsArmV8Runtime()` gate)
 
 ## Tests
