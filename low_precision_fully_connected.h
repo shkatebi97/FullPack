@@ -38,6 +38,22 @@ namespace LowPrecision {
         LowPrecision::Method GetMethodFromEnv();
         std::string GetVariableFromEnv(std::string variable);
         LowPrecision::DataType GetDataType(int type);
+
+        // Layer selection via LowPrecisionFC_Layers=ALL|0|0,2,5|dense_1,fc2
+        struct LayerSelection {
+            bool select_all = true;
+            std::vector<int> indices;
+            std::vector<std::string> names;
+            std::vector<std::string> invalid_tokens;
+            bool IsSelected(int index, const std::string& name = "") const;
+        };
+        LayerSelection ParseLayerSelectionFromEnv();
+        LayerSelection ParseLayerSelection(const std::string& raw);
+        bool IsLayerSelected(int index, const std::string& name = "");
+        bool IsLayerSelected(const LayerSelection& selection, int index, const std::string& name = "");
+        bool IsArmV8Runtime();
+        bool AF32WI8ShapeOk(int m, int k, int n);
+
         bool IsAppliable(
             LowPrecision::Method method, LowPrecision::Shape input_shape, LowPrecision::Shape filter_shape, 
             LowPrecision::DataType input_type, LowPrecision::DataType filter_type,
@@ -129,6 +145,13 @@ namespace LowPrecision {
         template<typename Ti, typename To>
         Status DePadMatrixFromShapeToShape(const Ti* input, To* output, Shape from_shape, Shape to_shape);
         Status ApplyDowncast(int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff);
+        // Saturating int32 -> int8 conversion: values outside [-128, 127] clamp
+        // instead of wrapping (same behaviour as the ARM sqxtn path).
+        inline int8_t SaturateInt32ToInt8(int32_t value){
+            return (int8_t)(value > 127 ? 127 : (value < -128 ? -128 : value));
+        }
+        // Portable reference of ApplyDowncast: divide by downcast_coeff, then saturate.
+        Status ApplyDowncastScalar(const int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff);
         void doScallingFactorMultiplication(int32_t* input, const float* scalling_factor, float* output,
                                             int batch_n, int input_n);
         LowPrecision::Status Mul(Matrix& lhs, Matrix& rhs, Matrix& dst, Method method, TimingDetailes* timing=nullptr);

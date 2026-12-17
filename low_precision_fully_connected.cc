@@ -1,5 +1,8 @@
 #include "low_precision_fully_connected.h"
 
+#include <cctype>
+#include <sstream>
+
 namespace LowPrecision{
     unsigned long int Shape::last_id = 0;
     TimingManager::~TimingManager(){
@@ -126,6 +129,127 @@ namespace LowPrecision{
             }
             return retval;
         }
+        static bool IsValidLayerNameToken(const std::string& token) {
+            if (token.empty()) return false;
+            char c0 = token[0];
+            if (!(std::isalpha(static_cast<unsigned char>(c0)) || c0 == '_'))
+                return false;
+            for (char c : token) {
+                if (std::isalnum(static_cast<unsigned char>(c)) ||
+                    c == '_' || c == '.' || c == '/' || c == ':' || c == '-')
+                    continue;
+                return false;
+            }
+            return true;
+        }
+        // A token matches the whole name or a '/'- or ':'-delimited run of
+        // components inside it ("conv1" matches "model/conv1/Conv2D" but not
+        // "conv10").
+        static bool LayerNameMatchesToken(const std::string& name, const std::string& token) {
+            auto is_boundary = [](char c) { return c == '/' || c == ':'; };
+            size_t pos = name.find(token);
+            while (pos != std::string::npos) {
+                size_t end = pos + token.size();
+                bool left_ok = (pos == 0) || is_boundary(name[pos - 1]);
+                bool right_ok = (end == name.size()) || is_boundary(name[end]);
+                if (left_ok && right_ok) return true;
+                pos = name.find(token, pos + 1);
+            }
+            return false;
+        }
+        bool LayerSelection::IsSelected(int index, const std::string& name) const {
+            if (select_all)
+                return true;
+            for (int idx : indices) {
+                if (idx == index)
+                    return true;
+            }
+            if (!name.empty()) {
+                for (const auto& n : names) {
+                    if (n.empty()) continue;
+                    if (LayerNameMatchesToken(name, n))
+                        return true;
+                }
+            }
+            return false;
+        }
+        LayerSelection ParseLayerSelection(const std::string& raw) {
+            LayerSelection selection;
+            std::string trimmed = raw;
+            // trim
+            auto l = trimmed.find_first_not_of(" \t\n\r");
+            if (l == std::string::npos) {
+                selection.select_all = true;
+                return selection;
+            }
+            auto r = trimmed.find_last_not_of(" \t\n\r");
+            trimmed = trimmed.substr(l, r - l + 1);
+            if (trimmed.empty()) {
+                selection.select_all = true;
+                return selection;
+            }
+            std::string upper = trimmed;
+            for (auto& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            if (upper == "ALL") {
+                selection.select_all = true;
+                return selection;
+            }
+            selection.select_all = false;
+            std::stringstream ss(trimmed);
+            std::string token;
+            while (std::getline(ss, token, ',')) {
+                auto tl = token.find_first_not_of(" \t\n\r");
+                if (tl == std::string::npos) continue;
+                auto tr = token.find_last_not_of(" \t\n\r");
+                token = token.substr(tl, tr - tl + 1);
+                if (token.empty()) continue;
+                std::string token_upper = token;
+                for (auto& c : token_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                if (token_upper == "ALL") {
+                    selection.select_all = true;
+                    selection.indices.clear();
+                    selection.names.clear();
+                    selection.invalid_tokens.clear();
+                    return selection;
+                }
+                bool is_index = !token.empty();
+                for (char c : token) {
+                    if (!std::isdigit(static_cast<unsigned char>(c))) {
+                        is_index = false;
+                        break;
+                    }
+                }
+                if (is_index) {
+                    selection.indices.push_back(std::stoi(token));
+                } else if (IsValidLayerNameToken(token)) {
+                    selection.names.push_back(token);
+                } else {
+                    selection.invalid_tokens.push_back(token);
+                }
+            }
+            return selection;
+        }
+        LayerSelection ParseLayerSelectionFromEnv() {
+            return ParseLayerSelection(GetVariableFromEnv("LowPrecisionFC_Layers"));
+        }
+        bool IsLayerSelected(const LayerSelection& selection, int index, const std::string& name) {
+            return selection.IsSelected(index, name);
+        }
+        bool IsLayerSelected(int index, const std::string& name) {
+            return ParseLayerSelectionFromEnv().IsSelected(index, name);
+        }
+        bool IsArmV8Runtime() {
+#if defined(IS_ARM64) || (defined(__aarch64__) || defined(__arm64__))
+            return true;
+#else
+            return false;
+#endif
+        }
+        // K must be a multiple of 16: GetPaddedShape pads AF32WI8 K to 16 and
+        // PadMatrixFromShapeToShape corrupts float data, so K%16 != 0 is wrong.
+        bool AF32WI8ShapeOk(int m, int k, int n) {
+            return (m % 4 == 0) && (k % 16 == 0) && (n % 4 == 0);
+        }
         LowPrecision::DataType GetDataType(int type){
             if (type == 1)
                 return DataType::Float32;
@@ -210,6 +334,29 @@ namespace LowPrecision{
             //     return !(input_shape.size[input_shape.number_dims - 1] % 16);
             if (method == Method::kNoOptimization)
                 return false;
+
+            if (method == Method::kAF32WI8) {
+                // AF32WI8 NEON kernel is ARMv8-only.
+                if (!IsArmV8Runtime())
+                    return false;
+                // input: [M, K], filter typically [N, K] or [K, N] after transpose handling upstream.
+                int m = (input_shape.number_dims >= 2) ? input_shape.size[0] : 0;
+                int k = (input_shape.number_dims >= 2) ? input_shape.size[input_shape.number_dims - 1] : 0;
+                int n = (filter_shape.number_dims >= 2) ? filter_shape.size[0] : 0;
+                // filter rows often = N (units), cols = K (input depth) in TFLite FC layout after .T()
+                if (filter_shape.number_dims >= 2) {
+                    // Prefer K from filter last dim if it matches input K.
+                    int filter_k = filter_shape.size[filter_shape.number_dims - 1];
+                    int filter_n = filter_shape.size[0];
+                    if (filter_k == k)
+                        n = filter_n;
+                    else if (filter_n == k) {
+                        n = filter_k;
+                    }
+                }
+                if (!AF32WI8ShapeOk(m, k, n))
+                    return false;
+            }
 
             // If none of the aboves
             return true;
@@ -704,6 +851,11 @@ namespace LowPrecision{
                 ret = LowPrecision::FullyConnected::SelfDependent::QuantizeFilter(method, input_ptr, input_padded_shape, output, layout);
             else if (method &  LowPrecision::Method::kBarrelShiftMul)
                 ret = LowPrecision::FullyConnected::BSM::QuantizeFilter(method, input_ptr, input_padded_shape, output, layout);
+            else if (method == LowPrecision::Method::kAF32WI8)
+                ret = LowPrecision::FullyConnected::Float32::QuantizeFilter(
+                    method, input_ptr, input_padded_shape, output, layout);
+            else
+                ret = Status::NotImplemented;
             
             if (need_padding)
                 LowPrecision::deallocate(input_ptr);
@@ -1913,31 +2065,42 @@ namespace LowPrecision{
                 input_sizes[i] = new_shape.size[i];
             return LowPrecision::Status::Success;
         }
+        // Element conversion used by Pad/DePad. Only int32 -> int8 (the downcast
+        // path) needs saturation; everything else is a plain conversion.
+        template <typename Ti, typename To>
+        struct PadElementConverter {
+            static inline To convert(Ti value){ return static_cast<To>(value); }
+        };
+        template <>
+        struct PadElementConverter<int32_t, int8_t> {
+            static inline int8_t convert(int32_t value){ return SaturateInt32ToInt8(value); }
+        };
+        // All sizes below are element counts: the copies are element-wise (not
+        // memcpy/memset with an element count passed as a byte count).
         template <typename Ti, typename To>
         Status PadMatrixFromShapeToShape(const Ti* input, To* output, Shape from_shape, Shape to_shape, const To pad_value){
             if (from_shape.number_dims != to_shape.number_dims) return Status::DimensionsMisMatch;
             if (from_shape.number_dims <= 0) return Status::SizesMisMatch;
             int num_dims = from_shape.number_dims;
             if (num_dims == 2){ // We only accept matrix or vector.
+                if (to_shape.size[0] < from_shape.size[0] || to_shape.size[1] < from_shape.size[1])
+                    return Status::SizesMisMatch;
                 for (int j = 0; j < from_shape.size[0]; j++){
-                    std::memcpy(&output[j * to_shape.size[1]], &input[j * from_shape.size[1]], from_shape.size[1]);
-                    // std::copy(&input[j * from_shape.size[1]], &input[(j + 1) * from_shape.size[1]], &output[j * to_shape.size[1]]);
-                    std::memset(&output[j * to_shape.size[1] + from_shape.size[1]], pad_value, to_shape.size[1] - from_shape.size[1]);
-                    // for (int i = from_shape.size[1]; i < to_shape.size[1]; i++)
-                    //     output[j * to_shape.size[1] + i] = pad_value;
+                    for (int i = 0; i < from_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = PadElementConverter<Ti, To>::convert(input[j * from_shape.size[1] + i]);
+                    for (int i = from_shape.size[1]; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = pad_value;
                 }
-                std::memset(&output[from_shape.size[0] * to_shape.size[1]], pad_value, (to_shape.size[0] - from_shape.size[0]) * to_shape.size[1]);
-                // for (int j = from_shape.size[0]; j < to_shape.size[0]; j++){
-                //     for (int i = 0; i < to_shape.size[1]; i++)
-                //         output[j * to_shape.size[1] + i] = pad_value;
-                // }
+                for (int j = from_shape.size[0]; j < to_shape.size[0]; j++)
+                    for (int i = 0; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = pad_value;
             }
             else{
-                std::memcpy(output, input, from_shape.size[0]);
-                // std::copy(input, &input[from_shape.size[0]], output);
-                std::memset(&output[from_shape.size[0]], pad_value, to_shape.size[0] - from_shape.size[0]);
-                // for (int i = from_shape.size[0]; i < to_shape.size[0]; i++)
-                //     output[i] = pad_value;
+                if (to_shape.size[0] < from_shape.size[0]) return Status::SizesMisMatch;
+                for (int i = 0; i < from_shape.size[0]; i++)
+                    output[i] = PadElementConverter<Ti, To>::convert(input[i]);
+                for (int i = from_shape.size[0]; i < to_shape.size[0]; i++)
+                    output[i] = pad_value;
             }
             return Status::Success;
         }
@@ -1947,15 +2110,40 @@ namespace LowPrecision{
             if (from_shape.number_dims <= 0) return Status::SizesMisMatch;
             int num_dims = to_shape.number_dims;
             if (num_dims == 2){ // We only accept matrix or vector.
-                for (int j = 0; j < to_shape.size[0]; j++){
-                    std::memcpy(&output[j * to_shape.size[1]], &input[j * from_shape.size[1]], to_shape.size[1]);
-                    // std::copy(&input[j * from_shape.size[1]], &input[j * from_shape.size[1] + to_shape.size[1]], &output[j * to_shape.size[1]]);
-                }
+                if (from_shape.size[0] < to_shape.size[0] || from_shape.size[1] < to_shape.size[1])
+                    return Status::SizesMisMatch;
+                for (int j = 0; j < to_shape.size[0]; j++)
+                    for (int i = 0; i < to_shape.size[1]; i++)
+                        output[j * to_shape.size[1] + i] = PadElementConverter<Ti, To>::convert(input[j * from_shape.size[1] + i]);
             }
             else{
-                std::memcpy(output, input, to_shape.size[0]);
-                // std::copy(input, &input[to_shape.size[0]], output);
+                if (from_shape.size[0] < to_shape.size[0]) return Status::SizesMisMatch;
+                for (int i = 0; i < to_shape.size[0]; i++)
+                    output[i] = PadElementConverter<Ti, To>::convert(input[i]);
             }
+            return Status::Success;
+        }
+        // Explicit instantiations so unit tests can exercise the element types in use.
+        template Status PadMatrixFromShapeToShape<int8_t, int8_t>(const int8_t*, int8_t*, Shape, Shape, const int8_t);
+        template Status PadMatrixFromShapeToShape<float, float>(const float*, float*, Shape, Shape, const float);
+        template Status PadMatrixFromShapeToShape<int32_t, int32_t>(const int32_t*, int32_t*, Shape, Shape, const int32_t);
+        template Status DePadMatrixFromShapeToShape<int8_t, int8_t>(const int8_t*, int8_t*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<float, float>(const float*, float*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<int32_t, int32_t>(const int32_t*, int32_t*, Shape, Shape);
+        template Status DePadMatrixFromShapeToShape<int32_t, int8_t>(const int32_t*, int8_t*, Shape, Shape);
+        Status ApplyDowncastScalar(const int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff){
+            if (downcast_coeff == 0) return Status::NotSupported;  // would divide by zero
+            if (shape.number_dims == 1){
+                for (int i = 0; i < shape.size[0]; i++)
+                    output[i] = SaturateInt32ToInt8(input[i] / downcast_coeff);
+            }
+            else if (shape.number_dims == 2){
+                for (int j = 0; j < shape.size[0]; j++)
+                    for (int i = 0; i < shape.size[1]; i++)
+                        output[j * shape.size[1] + i] = SaturateInt32ToInt8(input[j * shape.size[1] + i] / downcast_coeff);
+            }
+            else
+                return Status::NotSupported;
             return Status::Success;
         }
         Status ApplyDowncast(int32_t* input, int8_t* output, Shape shape, const int32_t downcast_coeff){
@@ -2054,18 +2242,7 @@ namespace LowPrecision{
             );
             return Status::Success;
             #else
-            if (shape.number_dims == 1){
-                for (int i = 0; i < shape.size[0]; i++)
-                    output[i] = input[i] / downcast_coeff;
-            }
-            else if (shape.number_dims == 2){
-                for (int j = 0; j < shape.size[0]; j++)
-                    for (int i = 0; i < shape.size[1]; i++)
-                        output[j * shape.size[1] + i] = input[j * shape.size[1] + i] / downcast_coeff;
-            }
-            else
-                return Status::NotSupported;
-            return Status::Success;
+            return ApplyDowncastScalar(input, output, shape, downcast_coeff);
             #endif
             #endif
             #endif
@@ -2601,10 +2778,16 @@ namespace LowPrecision{
                     Shape scratchpad_shape;
                     scratchpad_shape = padded_shape;
                     scratchpad_shape.flatsize = FullyConnected::TransformInputShape(method, scratchpad_shape.size, scratchpad_shape.number_dims);
+                    // With a single scratchpad the padded region follows the packed one only
+                    // when the method packs its output (GetOutputShapeListForMethod then
+                    // reserves two regions). Without packing the kernel writes the padded
+                    // result straight into the scratchpad, so the de-pad source is the
+                    // scratchpad itself; offsetting by flatsize would point past the buffer.
+                    const size_t padding_offset = requires_packing ? scratchpad_shape.flatsize : 0;
                     if (matrix.getDataType() == LowPrecision::DataType::Int32)
-                        matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + scratchpad_shape.flatsize);
+                        matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + padding_offset);
                     else 
-                        matrix.setPaddingScratchpad(matrix.getScratchpad() + scratchpad_shape.flatsize);
+                        matrix.setPaddingScratchpad(matrix.getScratchpad() + padding_offset);
                     matrix.setPaddingScratchpadSetting();
                     contain_padding_scratchpad = matrix.getPaddingScratchpadSetting();
                 }
@@ -2948,10 +3131,10 @@ namespace LowPrecision{
                     Shape scratchpad_shape;
                     scratchpad_shape = padded_shape;
                     scratchpad_shape.flatsize = FullyConnected::TransformInputShape(method, scratchpad_shape.size, scratchpad_shape.number_dims);
-                    // if (matrix.getDataType() == LowPrecision::DataType::Int32)
-                    //     matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + scratchpad_shape.flatsize);
-                    // else 
-                        matrix.setPaddingScratchpad(matrix.getScratchpad() + scratchpad_shape.flatsize);
+                    // See the note in the non-template overload: only a packing method has a
+                    // second region after the scratchpad.
+                    const size_t padding_offset = requires_packing ? scratchpad_shape.flatsize : 0;
+                    matrix.setPaddingScratchpad(matrix.getScratchpad() + padding_offset);
                     matrix.setPaddingScratchpadSetting();
                     contain_padding_scratchpad = matrix.getPaddingScratchpadSetting();
                 }

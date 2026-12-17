@@ -211,33 +211,13 @@ cc_library(
         "kernels-impl/SelfDependent-kernels/W4A8.cc",
         "kernels-impl/SelfDependent-kernels/W8A4.cc",
         "kernels-impl/SelfDependent-kernels/W2A2.cc",
-        # Float32 sources
+        # AF32WI8 float32 activations x int8 weights
         "kernels-impl/Float32.cc",
     ],
     hdrs = [
         "low_precision_fully_connected.h",
-        "kernels-interface/kernels.hh",
-        "kernels-interface/Int8-Int4.hh",
-        "kernels-interface/Int4-Int8.hh",
-        "kernels-interface/Int4-Int4.hh",
-        "kernels-interface/Int8-Int4Shift.hh",
-        "kernels-interface/Int8-Ternary.hh",
-        "kernels-interface/Ternary-Int8.hh",
-        "kernels-interface/Ternary-Ternary.hh",
-        "kernels-interface/Int8-Binary.hh",
-        "kernels-interface/Binary-Int8.hh",
-        "kernels-interface/Binary-Binary.hh",
-        "kernels-interface/Binary-Binary-XOR.hh",
-        "kernels-interface/Int8-Quaternary.hh",
-        "kernels-interface/Int3-Int3.hh",
-        "kernels-interface/ULPPACK.hh",
-        # BarrelShiftMultiplier sources
-        "kernels-interface/BarrelShiftMultiplier.hh",
-        # SelfDependent sources
-        "kernels-interface/SelfDependent.hh",
-        # Float32 sources
-        "kernels-interface/Float32.hh",
-    ],
+    ] + glob(["kernels-interface/*.hh"]),
+    includes = [".", "kernels-impl"],
     copts = tflite_copts() + tf_opts_nortti_if_android() + ARCH_FLAGS + ["-lm"] + ULPPACK_copts,
     defines = [
         "TFLITE_BUILD",
