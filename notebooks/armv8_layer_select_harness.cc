@@ -291,6 +291,110 @@ static void test_af32wi8_unaligned_shapes() {
   }
 }
 
+// End-to-end GEMM API (Prepare filter/input/output + GEMM, which pads the
+// operands and de-pads the int32 output) for int8-activation methods that use
+// the padding scratchpads, against a plain integer reference. Mirrors
+// run_gemm_api_tests<int8_t, int8_t, int32_t>() in
+// low_precision_fully_connected_test.cc. Pad<int8> was always correct; the int32
+// output De-Pad is what the Pad/DePad fix changes for M/N off the method's tile.
+// Returns 1 = matches reference, 0 = wrong output, -1 = a stage failed.
+static int gemm_api_int8(LowPrecision::Method method, int M, int K, int N) {
+  using namespace LowPrecision;
+  int in_d[2] = {M, K}, k_d[2] = {K, N}, o_d[2] = {M, N};
+  Shape input_shape = get_shape(in_d, 2), kernel_shape = get_shape(k_d, 2),
+        output_shape = get_shape(o_d, 2);
+  std::vector<int8_t> input(M * K), kernel(K * N);
+  std::vector<int32_t> output(M * N, 0), expected(M * N, 0);
+  for (int i = 0; i < M; ++i)
+    for (int j = 0; j < K; ++j) input[i * K + j] = (j % 2) ? 1 : 0;
+  for (int i = 0; i < K * N; ++i) kernel[i] = 1;
+  for (int m = 0; m < M; ++m)
+    for (int n = 0; n < N; ++n) {
+      int32_t acc = 0;
+      for (int k = 0; k < K; ++k) acc += (int32_t)input[m * K + k] * (int32_t)kernel[k * N + n];
+      expected[m * N + n] = acc;
+    }
+  ShapeList in_sp = GetInputShapeListForMethod(method, input_shape);
+  ShapeList k_sp = GetFilterShapeListForMethod(method, kernel_shape);
+  ShapeList o_sp = GetOutputShapeListForMethod(method, input_shape, kernel_shape, output_shape);
+  if (k_sp.empty()) return -1;
+  Shape filter_shape = k_sp.back();
+  size_t in_alloc = 0, k_alloc = 0, o_alloc = 0;
+  for (Shape sh : in_sp) in_alloc += sh.flatsize;
+  for (Shape sh : k_sp) k_alloc += sh.flatsize;
+  k_alloc -= filter_shape.flatsize;
+  for (Shape sh : o_sp) o_alloc += sh.flatsize;
+  int8_t* filter_data = allocate<int8_t>(filter_shape.flatsize);
+  int8_t* in_scratch = allocate<int8_t>(in_alloc);
+  int8_t* k_scratch = k_alloc ? allocate<int8_t>(k_alloc) : nullptr;
+  int32_t* o_scratch = o_alloc ? allocate<int32_t>(o_alloc) : nullptr;
+
+  Matrix_t<int8_t> filter_matrix;
+  filter_matrix.setDataAndPaddingAndScratchpadAndShape(kernel.data(), filter_data, k_scratch, kernel_shape);
+  if (k_sp.size() > 1) filter_matrix.setPaddingScratchpadSetting();
+  filter_matrix.setNeedScratchpad();
+  filter_matrix.setSignStatus(true);
+  filter_matrix.setMemLayout(MemLayout::kRowMajor);
+  Status fs = PrepareMatrixAsFilterForMethod(filter_matrix, method, nullptr);
+
+  Matrix_t<int8_t> input_matrix;
+  input_matrix.setDataAndScratchpadAndShape(input.data(), in_scratch, input_shape);
+  input_matrix.useSingleScratchpad();
+  if (in_sp.size() > 0) input_matrix.setNeedScratchpad();
+  input_matrix.setSignStatus(true);
+  input_matrix.setMemLayout(MemLayout::kRowMajor);
+  Status is = PrepareMatrixAsInputForMethod(input_matrix, method, nullptr);
+
+  Matrix_t<int32_t> output_matrix;
+  output_matrix.setDataAndScratchpadAndShape(output.data(), o_scratch, output_shape);
+  output_matrix.useSingleScratchpad();
+  if (o_sp.size() > 0) output_matrix.setNeedScratchpad();
+  output_matrix.setMemLayout(MemLayout::kRowMajor);
+  Status os = PrepareMatrixAsOutputForMethod(output_matrix, method, nullptr);
+
+  int result = -1;
+  if (mask_out_source(fs) == Status::Success && mask_out_source(is) == Status::Success &&
+      mask_out_source(os) == Status::Success) {
+    Status gs = GEMM(input_matrix, filter_matrix, output_matrix, method, nullptr);
+    if (mask_out_source(gs) == Status::Success) result = (output == expected) ? 1 : 0;
+  }
+  deallocate(filter_data);
+  deallocate(in_scratch);
+  if (k_scratch) deallocate(k_scratch);
+  if (o_scratch) deallocate(o_scratch);
+  return result;
+}
+
+// Aligned shapes must pass. Unaligned M/N are reported as INFO: they are still
+// wrong after the Pad/DePad fix (the first output row comes back as garbage), so
+// the remaining defect is not in Pad/DePad. Tracked as FIX-MN; flip these to
+// expect() once it is fixed. (Int8-Int4/Binary/Ternary use the older Mul API,
+// which has no scratchpad lists, and Int4xInt4 needs its own operand packing,
+// so they are not covered here.)
+static void test_int8_methods_unaligned_mn() {
+  using LowPrecision::Method;
+  struct M_ { Method m; const char* name; };
+  const M_ methods[] = {{Method::kBarrelShiftMulW8A8, "BSM_W8A8"},
+                        {Method::kBarrelShiftMulW4A4, "BSM_W4A4"}};
+  struct Case { int m, k, n; const char* tag; bool aligned; };
+  // K=128 satisfies every method's K padding, so M and N are the only variables.
+  const Case cases[] = {{8, 128, 8, "aligned", true},
+                        {5, 128, 8, "M5", false}, {6, 128, 8, "M6", false}, {7, 128, 8, "M7", false},
+                        {9, 128, 8, "M9", false}, {8, 128, 5, "N5", false}, {8, 128, 6, "N6", false},
+                        {8, 128, 9, "N9", false}, {5, 128, 9, "M5_N9", false}};
+  for (const M_& me : methods)
+    for (const Case& c : cases) {
+      int r = gemm_api_int8(me.m, c.m, c.k, c.n);
+      std::string name = std::string("gemm_api_") + me.name + "_" + c.tag + "_" +
+                         std::to_string(c.m) + "x" + std::to_string(c.k) + "x" + std::to_string(c.n);
+      if (c.aligned)
+        expect(r == 1, name.c_str(), r == 1 ? "" : (r == 0 ? "wrong output" : "stage failed"));
+      else
+        std::cout << "[INFO] " << name << " " << (r == 1 ? "correct" : (r == 0 ? "WRONG output (known: FIX-MN)" : "stage failed"))
+                  << std::endl;
+    }
+}
+
 int main() {
   std::cout << "IsArmV8Runtime=" << (IsArmV8Runtime() ? 1 : 0) << std::endl;
   test_parse_and_gates();
@@ -299,6 +403,7 @@ int main() {
   test_downcast_saturation();
   test_pad_depad_element_counts();
   test_af32wi8_unaligned_shapes();
+  test_int8_methods_unaligned_mn();
   std::cout << (g_failed ? "FAILED: " : "OK: ") << g_failed << " failures\n";
   return g_failed ? 1 : 0;
 }
