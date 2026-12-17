@@ -2778,10 +2778,16 @@ namespace LowPrecision{
                     Shape scratchpad_shape;
                     scratchpad_shape = padded_shape;
                     scratchpad_shape.flatsize = FullyConnected::TransformInputShape(method, scratchpad_shape.size, scratchpad_shape.number_dims);
+                    // With a single scratchpad the padded region follows the packed one only
+                    // when the method packs its output (GetOutputShapeListForMethod then
+                    // reserves two regions). Without packing the kernel writes the padded
+                    // result straight into the scratchpad, so the de-pad source is the
+                    // scratchpad itself; offsetting by flatsize would point past the buffer.
+                    const size_t padding_offset = requires_packing ? scratchpad_shape.flatsize : 0;
                     if (matrix.getDataType() == LowPrecision::DataType::Int32)
-                        matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + scratchpad_shape.flatsize);
+                        matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + padding_offset);
                     else 
-                        matrix.setPaddingScratchpad(matrix.getScratchpad() + scratchpad_shape.flatsize);
+                        matrix.setPaddingScratchpad(matrix.getScratchpad() + padding_offset);
                     matrix.setPaddingScratchpadSetting();
                     contain_padding_scratchpad = matrix.getPaddingScratchpadSetting();
                 }
@@ -3125,10 +3131,10 @@ namespace LowPrecision{
                     Shape scratchpad_shape;
                     scratchpad_shape = padded_shape;
                     scratchpad_shape.flatsize = FullyConnected::TransformInputShape(method, scratchpad_shape.size, scratchpad_shape.number_dims);
-                    // if (matrix.getDataType() == LowPrecision::DataType::Int32)
-                    //     matrix.setPaddingScratchpad(LowPrecision::get_pointer_as<int32_t>(matrix.getScratchpad()) + scratchpad_shape.flatsize);
-                    // else 
-                        matrix.setPaddingScratchpad(matrix.getScratchpad() + scratchpad_shape.flatsize);
+                    // See the note in the non-template overload: only a packing method has a
+                    // second region after the scratchpad.
+                    const size_t padding_offset = requires_packing ? scratchpad_shape.flatsize : 0;
+                    matrix.setPaddingScratchpad(matrix.getScratchpad() + padding_offset);
                     matrix.setPaddingScratchpadSetting();
                     contain_padding_scratchpad = matrix.getPaddingScratchpadSetting();
                 }

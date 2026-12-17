@@ -365,12 +365,11 @@ static int gemm_api_int8(LowPrecision::Method method, int M, int K, int N) {
   return result;
 }
 
-// Aligned shapes must pass. Unaligned M/N are reported as INFO: they are still
-// wrong after the Pad/DePad fix (the first output row comes back as garbage), so
-// the remaining defect is not in Pad/DePad. Tracked as FIX-MN; flip these to
-// expect() once it is fixed. (Int8-Int4/Binary/Ternary use the older Mul API,
-// which has no scratchpad lists, and Int4xInt4 needs its own operand packing,
-// so they are not covered here.)
+// Unaligned M/N used to come back with a garbage first row: with a single
+// scratchpad, Prepare placed the padded output region past the end of a buffer
+// that only has one region for methods that do not pack their output (FIX-MN).
+// (Int8-Int4/Binary/Ternary use the older Mul API, which has no scratchpad lists,
+// and Int4xInt4 needs its own operand packing, so they are not covered here.)
 static void test_int8_methods_unaligned_mn() {
   using LowPrecision::Method;
   struct M_ { Method m; const char* name; };
@@ -387,11 +386,7 @@ static void test_int8_methods_unaligned_mn() {
       int r = gemm_api_int8(me.m, c.m, c.k, c.n);
       std::string name = std::string("gemm_api_") + me.name + "_" + c.tag + "_" +
                          std::to_string(c.m) + "x" + std::to_string(c.k) + "x" + std::to_string(c.n);
-      if (c.aligned)
-        expect(r == 1, name.c_str(), r == 1 ? "" : (r == 0 ? "wrong output" : "stage failed"));
-      else
-        std::cout << "[INFO] " << name << " " << (r == 1 ? "correct" : (r == 0 ? "WRONG output (known: FIX-MN)" : "stage failed"))
-                  << std::endl;
+      expect(r == 1, name.c_str(), r == 1 ? "" : (r == 0 ? "wrong output" : "stage failed"));
     }
 }
 
